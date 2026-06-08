@@ -166,6 +166,11 @@ class GetAvailableDoctorsRequest(BaseModel):
         validation_alias=AliasChoices("date", "appointment_date"),
     )
     speciality: Optional[str] = Field(default=None, description="Requested speciality, for example Cardiologist")
+    reason: Optional[str] = Field(
+        default=None,
+        description="Patient reason or symptoms, for example headache or chest pain",
+        validation_alias=AliasChoices("reason", "symptoms", "complaint"),
+    )
     doctor_name: Optional[str] = Field(default=None, description="Optional preferred doctor name")
     start_time: Optional[str] = Field(
         default=None,
@@ -198,16 +203,40 @@ class GetAvailableDoctorsResponse(BaseModel):
     message: str
     requested_time: Optional[str] = None
     requested_time_available: Optional[bool] = None
+    resolved_speciality: Optional[str] = None
+    resolved_from_reason: Optional[str] = None
 
 
 class BookDoctorAppointmentRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
     patient_name: str
     phone_number: Optional[str] = None
-    reason: Optional[str] = None
-    doctor_name: str
+    reason: Optional[str] = Field(
+        default=None,
+        description="Patient reason or symptoms used to pick the right doctor",
+        validation_alias=AliasChoices("reason", "symptoms", "complaint"),
+    )
+    doctor_name: Optional[str] = Field(
+        default=None,
+        description="Optional when reason or speciality is provided",
+    )
     speciality: Optional[str] = None
-    date: dt.date = Field(..., description="Appointment date in YYYY-MM-DD format")
-    start_time: str = Field(..., description="Example: 10:00 AM")
+    date: dt.date = Field(
+        ...,
+        description="Appointment date in YYYY-MM-DD format",
+        validation_alias=AliasChoices("date", "appointment_date"),
+    )
+    start_time: str = Field(
+        ...,
+        description="Example: 10:00 AM",
+        validation_alias=AliasChoices("start_time", "time", "appointment_time"),
+    )
+
+    @field_validator("date", mode="before")
+    @classmethod
+    def parse_date(cls, value):
+        return _parse_flexible_date(value)
 
 
 class BookDoctorAppointmentResponse(BaseModel):
@@ -219,8 +248,53 @@ class BookDoctorAppointmentResponse(BaseModel):
 # -----------------------------------------------------------------------------
 # Helper functions
 # -----------------------------------------------------------------------------
+SPECIALITY_KEYWORDS: dict[str, list[str]] = {
+    "Cardiologist": [
+        "chest pain",
+        "heart",
+        "cardiac",
+        "blood pressure",
+        "hypertension",
+        "palpitation",
+        "breathless",
+        "breathlessness",
+    ],
+    "Dentist": [
+        "toothache",
+        "tooth pain",
+        "dental",
+        "teeth",
+        "tooth",
+        "gum",
+        "cavity",
+        "jaw pain",
+    ],
+    "Neurologist": [
+        "headache",
+        "migraine",
+        "dizziness",
+        "vertigo",
+        "seizure",
+        "numbness",
+        "tingling",
+    ],
+}
+
+
 def _normalize(value: Optional[str]) -> str:
     return (value or "").strip().lower()
+
+
+def _resolve_speciality_from_reason(reason: Optional[str]) -> Optional[str]:
+    """Map patient reason/symptoms to the most relevant doctor speciality."""
+    if not reason:
+        return None
+
+    normalized_reason = _normalize(reason)
+    for speciality, keywords in SPECIALITY_KEYWORDS.items():
+        if any(keyword in normalized_reason for keyword in keywords):
+            return speciality
+    return None
 
 
 def _parse_time(time_text: str) -> dt.time:
@@ -340,6 +414,22 @@ def _seed_initial_doctor_availability(db: Session) -> None:
             "date": dt.date(2026, 6, 6),
             "start_time": _parse_time("12:30 PM"),
             "end_time": _parse_time("01:00 PM"),
+            "status": "available",
+        },
+        {
+            "doctor_name": "Dr. Mehta",
+            "speciality": "Neurologist",
+            "date": dt.date(2026, 6, 6),
+            "start_time": _parse_time("10:00 AM"),
+            "end_time": _parse_time("10:30 AM"),
+            "status": "available",
+        },
+        {
+            "doctor_name": "Dr. Mehta",
+            "speciality": "Neurologist",
+            "date": dt.date(2026, 6, 6),
+            "start_time": _parse_time("02:00 PM"),
+            "end_time": _parse_time("02:30 PM"),
             "status": "available",
         },
     ]
@@ -536,14 +626,19 @@ def _get_available_doctors(
     speciality: Optional[str] = None,
     doctor_name: Optional[str] = None,
     start_time: Optional[str] = None,
+    reason: Optional[str] = None,
 ) -> GetAvailableDoctorsResponse:
+    resolved_speciality = speciality or _resolve_speciality_from_reason(reason)
+
     query = select(DoctorAvailability).where(
         DoctorAvailability.date == date,
         func.lower(DoctorAvailability.status) == "available",
     )
 
-    if speciality:
-        query = query.where(func.lower(DoctorAvailability.speciality).contains(_normalize(speciality)))
+    if resolved_speciality:
+        query = query.where(
+            func.lower(DoctorAvailability.speciality).contains(_normalize(resolved_speciality))
+        )
 
     if doctor_name:
         query = query.where(func.lower(DoctorAvailability.doctor_name).contains(_normalize(doctor_name)))
@@ -576,6 +671,10 @@ def _get_available_doctors(
         for (doctor_name_value, speciality_value), slots in doctors_map.items()
     ]
 
+    reason_prefix = ""
+    if reason and resolved_speciality:
+        reason_prefix = f"For '{reason}', we recommend a {resolved_speciality}. "
+
     requested_time_formatted = None
     requested_time_available = None
 
@@ -599,20 +698,23 @@ def _get_available_doctors(
         if matching_doctors:
             available_doctors = matching_doctors
             message = (
-                f"{requested_time_formatted} is available on {date.isoformat()}: "
+                f"{reason_prefix}{requested_time_formatted} is available on {date.isoformat()}: "
                 f"{_slot_summary(available_doctors)}."
             )
         elif not available_doctors:
-            message = f"No doctors are available on {date.isoformat()}."
+            message = f"{reason_prefix}No doctors are available on {date.isoformat()}."
         else:
             message = (
-                f"{requested_time_formatted} is not available on {date.isoformat()}. "
+                f"{reason_prefix}{requested_time_formatted} is not available on {date.isoformat()}. "
                 f"Other available slots: {_slot_summary(available_doctors)}."
             )
     elif not available_doctors:
-        message = f"No doctors are available on {date.isoformat()}."
+        message = f"{reason_prefix}No doctors are available on {date.isoformat()}."
     else:
-        message = f"Available doctors on {date.isoformat()}: {_slot_summary(available_doctors)}."
+        message = (
+            f"{reason_prefix}Available doctors on {date.isoformat()}: "
+            f"{_slot_summary(available_doctors)}."
+        )
 
     return GetAvailableDoctorsResponse(
         success=True,
@@ -621,6 +723,8 @@ def _get_available_doctors(
         message=message,
         requested_time=requested_time_formatted,
         requested_time_available=requested_time_available,
+        resolved_speciality=resolved_speciality,
+        resolved_from_reason=reason,
     )
 
 
@@ -632,6 +736,7 @@ def get_available_doctors_post(request: GetAvailableDoctorsRequest, db: Session 
         speciality=request.speciality,
         doctor_name=request.doctor_name,
         start_time=request.start_time,
+        reason=request.reason,
     )
 
 
@@ -639,6 +744,7 @@ def get_available_doctors_post(request: GetAvailableDoctorsRequest, db: Session 
 def get_available_doctors_get(
     date: dt.date = Query(..., description="Appointment date in YYYY-MM-DD format"),
     speciality: Optional[str] = Query(default=None),
+    reason: Optional[str] = Query(default=None),
     doctor_name: Optional[str] = Query(default=None),
     start_time: Optional[str] = Query(default=None, description="Example: 10:00 AM"),
     db: Session = Depends(get_db),
@@ -649,6 +755,7 @@ def get_available_doctors_get(
         speciality=speciality,
         doctor_name=doctor_name,
         start_time=start_time,
+        reason=reason,
     )
 
 
@@ -658,41 +765,72 @@ def get_available_doctors_get(
 @app.post("/book_doctor_appointment/", response_model=BookDoctorAppointmentResponse)
 def book_doctor_appointment(request: BookDoctorAppointmentRequest, db: Session = Depends(get_db)):
     selected_start_time = _parse_time(request.start_time)
+    resolved_speciality = request.speciality or _resolve_speciality_from_reason(request.reason)
 
     slot_query = select(DoctorAvailability).where(
-        func.lower(DoctorAvailability.doctor_name) == _normalize(request.doctor_name),
         DoctorAvailability.date == request.date,
         DoctorAvailability.start_time == selected_start_time,
+        func.lower(DoctorAvailability.status) == "available",
     )
 
-    if request.speciality:
-        slot_query = slot_query.where(func.lower(DoctorAvailability.speciality).contains(_normalize(request.speciality)))
-
-    selected_slot = db.execute(slot_query).scalar_one_or_none()
-
-    if not selected_slot:
+    if request.doctor_name:
+        slot_query = slot_query.where(
+            func.lower(DoctorAvailability.doctor_name) == _normalize(request.doctor_name)
+        )
+    elif resolved_speciality:
+        slot_query = slot_query.where(
+            func.lower(DoctorAvailability.speciality).contains(_normalize(resolved_speciality))
+        )
+    else:
         raise HTTPException(
-            status_code=404,
-            detail=f"No slot found for {request.doctor_name} on {request.date.isoformat()} at {request.start_time}.",
+            status_code=400,
+            detail=(
+                "Provide doctor_name, speciality, or a reason/symptom such as headache "
+                "so the correct doctor can be selected."
+            ),
         )
 
-    if _normalize(selected_slot.status) != "available":
+    selected_slot = db.execute(slot_query.order_by(DoctorAvailability.doctor_name.asc())).scalars().first()
+
+    if not selected_slot:
+        if resolved_speciality:
+            detail_message = (
+                f"No available {resolved_speciality} slot on {request.date.isoformat()} "
+                f"at {request.start_time}."
+            )
+        elif request.doctor_name:
+            detail_message = (
+                f"No slot found for {request.doctor_name} on {request.date.isoformat()} "
+                f"at {request.start_time}."
+            )
+        else:
+            detail_message = (
+                f"No available slot on {request.date.isoformat()} at {request.start_time}."
+            )
+
         alternative_slots = db.execute(
             select(DoctorAvailability)
             .where(
-                func.lower(DoctorAvailability.doctor_name) == _normalize(request.doctor_name),
                 DoctorAvailability.date == request.date,
                 func.lower(DoctorAvailability.status) == "available",
+                *(
+                    [func.lower(DoctorAvailability.speciality).contains(_normalize(resolved_speciality))]
+                    if resolved_speciality
+                    else []
+                ),
             )
             .order_by(DoctorAvailability.start_time.asc())
         ).scalars().all()
 
         raise HTTPException(
-            status_code=409,
+            status_code=404,
             detail={
-                "message": f"The selected slot is already booked for {request.doctor_name}.",
+                "message": detail_message,
+                "resolved_speciality": resolved_speciality,
                 "available_slots": [
                     {
+                        "doctor_name": slot.doctor_name,
+                        "speciality": slot.speciality,
                         "start_time": _format_time(slot.start_time),
                         "end_time": _format_time(slot.end_time),
                     }
@@ -723,8 +861,12 @@ def book_doctor_appointment(request: BookDoctorAppointmentRequest, db: Session =
     db.refresh(new_appointment)
 
     response_obj = _appointment_to_response(new_appointment)
+    reason_note = ""
+    if request.reason and resolved_speciality:
+        reason_note = f" for {request.reason} with a {resolved_speciality}"
+
     message = (
-        f"Appointment booked successfully with {selected_slot.doctor_name} "
+        f"Appointment booked successfully with {selected_slot.doctor_name}{reason_note} "
         f"on {request.date.strftime('%B %d, %Y')} at {_format_time(selected_slot.start_time)}."
     )
 
