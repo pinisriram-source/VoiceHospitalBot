@@ -1,11 +1,16 @@
 import datetime as dt
+import logging
 from typing import Optional
 
-from fastapi import FastAPI, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
+from fastapi import FastAPI, Depends, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import func, select, text, and_
 from sqlalchemy.orm import Session
 import uvicorn
+
+logger = logging.getLogger("voicehospitalbot")
 
 from database import init_db, Appointment, DoctorAvailability, get_db, engine, is_sqlite
 
@@ -42,9 +47,54 @@ ensure_sqlite_schema()
 app = FastAPI(title="Clinic Appointment Backend for Vapi")
 
 
+@app.middleware("http")
+async def log_requests(request: Request, call_next):
+    logger.info("%s %s", request.method, request.url.path)
+    response = await call_next(request)
+    logger.info("%s %s -> %s", request.method, request.url.path, response.status_code)
+    return response
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    logger.error(
+        "Validation error on %s %s: %s",
+        request.method,
+        request.url.path,
+        exc.errors(),
+    )
+    return JSONResponse(
+        status_code=422,
+        content={
+            "success": False,
+            "message": "Invalid request parameters. Use date in YYYY-MM-DD format.",
+            "detail": exc.errors(),
+        },
+    )
+
+
 @app.get("/health")
 def health_check():
     return {"status": "ok"}
+
+
+def _parse_flexible_date(value) -> dt.date:
+    if isinstance(value, dt.date):
+        return value
+    if isinstance(value, dt.datetime):
+        return value.date()
+    if isinstance(value, str):
+        cleaned = value.strip()
+        for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%B %d, %Y", "%b %d, %Y", "%d-%m-%Y"):
+            try:
+                return dt.datetime.strptime(cleaned, fmt).date()
+            except ValueError:
+                continue
+        try:
+            return dt.date.fromisoformat(cleaned[:10])
+        except ValueError:
+            pass
+    raise ValueError(f"Could not parse date: {value}")
 
 
 # -----------------------------------------------------------------------------
@@ -93,6 +143,7 @@ class SeedDoctorAvailabilityRequest(BaseModel):
 
 class SeedDoctorAvailabilityResponse(BaseModel):
     inserted_count: int
+    updated_count: int
     message: str
 
 
@@ -107,9 +158,25 @@ class DoctorAvailabilityListItem(BaseModel):
 
 
 class GetAvailableDoctorsRequest(BaseModel):
-    date: dt.date = Field(..., description="Appointment date in YYYY-MM-DD format")
+    model_config = ConfigDict(populate_by_name=True)
+
+    date: dt.date = Field(
+        ...,
+        description="Appointment date in YYYY-MM-DD format",
+        validation_alias=AliasChoices("date", "appointment_date"),
+    )
     speciality: Optional[str] = Field(default=None, description="Requested speciality, for example Cardiologist")
     doctor_name: Optional[str] = Field(default=None, description="Optional preferred doctor name")
+    start_time: Optional[str] = Field(
+        default=None,
+        description="Optional preferred time, for example 10:00 AM",
+        validation_alias=AliasChoices("start_time", "time", "appointment_time"),
+    )
+
+    @field_validator("date", mode="before")
+    @classmethod
+    def parse_date(cls, value):
+        return _parse_flexible_date(value)
 
 
 class AvailableSlotResponse(BaseModel):
@@ -125,9 +192,12 @@ class DoctorAvailabilityResponse(BaseModel):
 
 
 class GetAvailableDoctorsResponse(BaseModel):
+    success: bool
     date: dt.date
     available_doctors: list[DoctorAvailabilityResponse]
     message: str
+    requested_time: Optional[str] = None
+    requested_time_available: Optional[bool] = None
 
 
 class BookDoctorAppointmentRequest(BaseModel):
@@ -373,6 +443,7 @@ def list_appointments(
 @app.post("/seed_doctor_availability/", response_model=SeedDoctorAvailabilityResponse)
 def seed_doctor_availability(request: SeedDoctorAvailabilityRequest, db: Session = Depends(get_db)):
     inserted_count = 0
+    updated_count = 0
 
     for item in request.slots:
         start_time = _parse_time(item.start_time)
@@ -394,6 +465,9 @@ def seed_doctor_availability(request: SeedDoctorAvailabilityRequest, db: Session
             existing_slot.speciality = item.speciality.strip()
             existing_slot.end_time = end_time
             existing_slot.status = status
+            if status == "available":
+                existing_slot.appointment_id = None
+            updated_count += 1
         else:
             db.add(
                 DoctorAvailability(
@@ -411,7 +485,11 @@ def seed_doctor_availability(request: SeedDoctorAvailabilityRequest, db: Session
 
     return SeedDoctorAvailabilityResponse(
         inserted_count=inserted_count,
-        message=f"Doctor availability saved. New rows inserted: {inserted_count}.",
+        updated_count=updated_count,
+        message=(
+            f"Doctor availability saved. "
+            f"Inserted: {inserted_count}, updated: {updated_count}."
+        ),
     )
 
 
@@ -444,18 +522,31 @@ def list_doctor_availability(
 # -----------------------------------------------------------------------------
 # Vapi tool endpoint 1: get_available_doctors
 # -----------------------------------------------------------------------------
-@app.post("/get_available_doctors/", response_model=GetAvailableDoctorsResponse)
-def get_available_doctors(request: GetAvailableDoctorsRequest, db: Session = Depends(get_db)):
+def _slot_summary(available_doctors: list[DoctorAvailabilityResponse]) -> str:
+    parts = []
+    for doctor in available_doctors:
+        slot_times = ", ".join(slot.start_time for slot in doctor.available_slots)
+        parts.append(f"{doctor.doctor_name} ({doctor.speciality}) at {slot_times}")
+    return "; ".join(parts)
+
+
+def _get_available_doctors(
+    date: dt.date,
+    db: Session,
+    speciality: Optional[str] = None,
+    doctor_name: Optional[str] = None,
+    start_time: Optional[str] = None,
+) -> GetAvailableDoctorsResponse:
     query = select(DoctorAvailability).where(
-        DoctorAvailability.date == request.date,
+        DoctorAvailability.date == date,
         func.lower(DoctorAvailability.status) == "available",
     )
 
-    if request.speciality:
-        query = query.where(func.lower(DoctorAvailability.speciality).contains(_normalize(request.speciality)))
+    if speciality:
+        query = query.where(func.lower(DoctorAvailability.speciality).contains(_normalize(speciality)))
 
-    if request.doctor_name:
-        query = query.where(func.lower(DoctorAvailability.doctor_name).contains(_normalize(request.doctor_name)))
+    if doctor_name:
+        query = query.where(func.lower(DoctorAvailability.doctor_name).contains(_normalize(doctor_name)))
 
     available_slots = db.execute(
         query.order_by(
@@ -478,23 +569,86 @@ def get_available_doctors(request: GetAvailableDoctorsRequest, db: Session = Dep
 
     available_doctors = [
         DoctorAvailabilityResponse(
-            doctor_name=doctor_name,
-            speciality=speciality,
+            doctor_name=doctor_name_value,
+            speciality=speciality_value,
             available_slots=slots,
         )
-        for (doctor_name, speciality), slots in doctors_map.items()
+        for (doctor_name_value, speciality_value), slots in doctors_map.items()
     ]
 
-    if not available_doctors:
-        message = f"No doctors are available on {request.date.isoformat()}."
+    requested_time_formatted = None
+    requested_time_available = None
+
+    if start_time:
+        requested_time_formatted = _format_time(_parse_time(start_time))
+        matching_doctors = []
+        for doctor in available_doctors:
+            matching_slots = [
+                slot for slot in doctor.available_slots if slot.start_time == requested_time_formatted
+            ]
+            if matching_slots:
+                matching_doctors.append(
+                    DoctorAvailabilityResponse(
+                        doctor_name=doctor.doctor_name,
+                        speciality=doctor.speciality,
+                        available_slots=matching_slots,
+                    )
+                )
+
+        requested_time_available = bool(matching_doctors)
+        if matching_doctors:
+            available_doctors = matching_doctors
+            message = (
+                f"{requested_time_formatted} is available on {date.isoformat()}: "
+                f"{_slot_summary(available_doctors)}."
+            )
+        elif not available_doctors:
+            message = f"No doctors are available on {date.isoformat()}."
+        else:
+            message = (
+                f"{requested_time_formatted} is not available on {date.isoformat()}. "
+                f"Other available slots: {_slot_summary(available_doctors)}."
+            )
+    elif not available_doctors:
+        message = f"No doctors are available on {date.isoformat()}."
     else:
-        names = ", ".join([doctor.doctor_name for doctor in available_doctors])
-        message = f"Available doctors on {request.date.isoformat()}: {names}."
+        message = f"Available doctors on {date.isoformat()}: {_slot_summary(available_doctors)}."
 
     return GetAvailableDoctorsResponse(
-        date=request.date,
+        success=True,
+        date=date,
         available_doctors=available_doctors,
         message=message,
+        requested_time=requested_time_formatted,
+        requested_time_available=requested_time_available,
+    )
+
+
+@app.post("/get_available_doctors/", response_model=GetAvailableDoctorsResponse)
+def get_available_doctors_post(request: GetAvailableDoctorsRequest, db: Session = Depends(get_db)):
+    return _get_available_doctors(
+        date=request.date,
+        db=db,
+        speciality=request.speciality,
+        doctor_name=request.doctor_name,
+        start_time=request.start_time,
+    )
+
+
+@app.get("/get_available_doctors/", response_model=GetAvailableDoctorsResponse)
+def get_available_doctors_get(
+    date: dt.date = Query(..., description="Appointment date in YYYY-MM-DD format"),
+    speciality: Optional[str] = Query(default=None),
+    doctor_name: Optional[str] = Query(default=None),
+    start_time: Optional[str] = Query(default=None, description="Example: 10:00 AM"),
+    db: Session = Depends(get_db),
+):
+    return _get_available_doctors(
+        date=date,
+        db=db,
+        speciality=speciality,
+        doctor_name=doctor_name,
+        start_time=start_time,
     )
 
 
