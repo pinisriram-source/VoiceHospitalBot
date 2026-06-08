@@ -1,0 +1,585 @@
+import datetime as dt
+from typing import Optional
+
+from fastapi import FastAPI, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
+from sqlalchemy import func, select, text, and_
+from sqlalchemy.orm import Session
+import uvicorn
+
+from database import init_db, Appointment, DoctorAvailability, get_db, engine, is_sqlite
+
+init_db()
+
+
+def ensure_sqlite_schema() -> None:
+    """
+    Local SQLite helper for development/testing.
+    - create_all() creates missing tables.
+    - This helper adds missing columns to old existing tables.
+    """
+    if not is_sqlite():
+        return
+
+    with engine.begin() as connection:
+        appointment_columns = {
+            row[1]
+            for row in connection.execute(text("PRAGMA table_info(appointments)"))
+        }
+
+        if "doctor_name" not in appointment_columns:
+            connection.execute(text("ALTER TABLE appointments ADD COLUMN doctor_name VARCHAR"))
+
+        if "speciality" not in appointment_columns:
+            connection.execute(text("ALTER TABLE appointments ADD COLUMN speciality VARCHAR"))
+
+        if "phone_number" not in appointment_columns:
+            connection.execute(text("ALTER TABLE appointments ADD COLUMN phone_number VARCHAR"))
+
+
+ensure_sqlite_schema()
+
+app = FastAPI(title="Clinic Appointment Backend for Vapi")
+
+
+@app.get("/health")
+def health_check():
+    return {"status": "ok"}
+
+
+# -----------------------------------------------------------------------------
+# Pydantic models
+# -----------------------------------------------------------------------------
+class AppointmentRequest(BaseModel):
+    patient_name: str
+    phone_number: Optional[str] = None
+    reason: Optional[str] = None
+    start_time: dt.datetime
+
+
+class AppointmentResponse(BaseModel):
+    id: int
+    patient_name: str
+    phone_number: Optional[str] = None
+    reason: Optional[str] = None
+    start_time: dt.datetime
+    canceled: bool
+    created_at: dt.datetime
+    doctor_name: Optional[str] = None
+    speciality: Optional[str] = None
+
+
+class CancelAppointmentRequest(BaseModel):
+    patient_name: str
+    date: dt.date
+
+
+class CancelAppointmentResponse(BaseModel):
+    canceled_count: int
+
+
+class DoctorAvailabilitySeedItem(BaseModel):
+    doctor_name: str
+    speciality: str
+    date: dt.date
+    start_time: str = Field(..., description="Example: 10:00 AM")
+    end_time: str = Field(..., description="Example: 10:30 AM")
+    status: str = Field(default="available", description="available or booked")
+
+
+class SeedDoctorAvailabilityRequest(BaseModel):
+    slots: list[DoctorAvailabilitySeedItem]
+
+
+class SeedDoctorAvailabilityResponse(BaseModel):
+    inserted_count: int
+    message: str
+
+
+class DoctorAvailabilityListItem(BaseModel):
+    id: int
+    doctor_name: str
+    speciality: str
+    date: dt.date
+    start_time: str
+    end_time: str
+    status: str
+
+
+class GetAvailableDoctorsRequest(BaseModel):
+    date: dt.date = Field(..., description="Appointment date in YYYY-MM-DD format")
+    speciality: Optional[str] = Field(default=None, description="Requested speciality, for example Cardiologist")
+    doctor_name: Optional[str] = Field(default=None, description="Optional preferred doctor name")
+
+
+class AvailableSlotResponse(BaseModel):
+    start_time: str
+    end_time: str
+    status: str
+
+
+class DoctorAvailabilityResponse(BaseModel):
+    doctor_name: str
+    speciality: str
+    available_slots: list[AvailableSlotResponse]
+
+
+class GetAvailableDoctorsResponse(BaseModel):
+    date: dt.date
+    available_doctors: list[DoctorAvailabilityResponse]
+    message: str
+
+
+class BookDoctorAppointmentRequest(BaseModel):
+    patient_name: str
+    phone_number: Optional[str] = None
+    reason: Optional[str] = None
+    doctor_name: str
+    speciality: Optional[str] = None
+    date: dt.date = Field(..., description="Appointment date in YYYY-MM-DD format")
+    start_time: str = Field(..., description="Example: 10:00 AM")
+
+
+class BookDoctorAppointmentResponse(BaseModel):
+    success: bool
+    message: str
+    appointment: AppointmentResponse
+
+
+# -----------------------------------------------------------------------------
+# Helper functions
+# -----------------------------------------------------------------------------
+def _normalize(value: Optional[str]) -> str:
+    return (value or "").strip().lower()
+
+
+def _parse_time(time_text: str) -> dt.time:
+    """Accepts '10:00 AM', '10:00', or '14:30'."""
+    cleaned = time_text.strip()
+    for fmt in ("%I:%M %p", "%H:%M"):
+        try:
+            return dt.datetime.strptime(cleaned, fmt).time()
+        except ValueError:
+            continue
+    raise HTTPException(
+        status_code=400,
+        detail=f"Invalid time format: {time_text}. Use format like '10:00 AM'.",
+    )
+
+
+def _format_time(value: dt.time) -> str:
+    return value.strftime("%I:%M %p")
+
+
+def _appointment_to_response(appointment: Appointment) -> AppointmentResponse:
+    return AppointmentResponse(
+        id=appointment.id,
+        patient_name=appointment.patient_name,
+        phone_number=appointment.phone_number,
+        reason=appointment.reason,
+        start_time=appointment.start_time,
+        canceled=appointment.cancelled,
+        created_at=appointment.created_at,
+        doctor_name=appointment.doctor_name,
+        speciality=appointment.speciality,
+    )
+
+
+def _seed_initial_doctor_availability(db: Session) -> None:
+    """Adds your sample doctor availability data only if the table is empty."""
+    existing_count = db.execute(select(func.count(DoctorAvailability.id))).scalar_one()
+    if existing_count > 0:
+        return
+
+    sample_slots = [
+        {
+            "doctor_name": "Dr. Ramesh",
+            "speciality": "Cardiologist",
+            "date": dt.date(2026, 6, 6),
+            "start_time": _parse_time("10:00 AM"),
+            "end_time": _parse_time("10:30 AM"),
+            "status": "available",
+        },
+        {
+            "doctor_name": "Dr. Ramesh",
+            "speciality": "Cardiologist",
+            "date": dt.date(2026, 6, 6),
+            "start_time": _parse_time("10:30 AM"),
+            "end_time": _parse_time("11:00 AM"),
+            "status": "booked",
+        },
+        {
+            "doctor_name": "Dr. Ramesh",
+            "speciality": "Cardiologist",
+            "date": dt.date(2026, 6, 6),
+            "start_time": _parse_time("11:00 AM"),
+            "end_time": _parse_time("11:30 AM"),
+            "status": "available",
+        },
+        {
+            "doctor_name": "Dr. Ramesh",
+            "speciality": "Cardiologist",
+            "date": dt.date(2026, 6, 6),
+            "start_time": _parse_time("11:30 AM"),
+            "end_time": _parse_time("12:00 PM"),
+            "status": "available",
+        },
+        {
+            "doctor_name": "Dr. Ramesh",
+            "speciality": "Cardiologist",
+            "date": dt.date(2026, 6, 6),
+            "start_time": _parse_time("12:00 PM"),
+            "end_time": _parse_time("12:30 PM"),
+            "status": "available",
+        },
+        {
+            "doctor_name": "Dr. Ramesh",
+            "speciality": "Cardiologist",
+            "date": dt.date(2026, 6, 6),
+            "start_time": _parse_time("12:30 PM"),
+            "end_time": _parse_time("01:00 PM"),
+            "status": "available",
+        },
+        {
+            "doctor_name": "Dr. Priya",
+            "speciality": "Dentist",
+            "date": dt.date(2026, 6, 6),
+            "start_time": _parse_time("11:00 AM"),
+            "end_time": _parse_time("11:30 AM"),
+            "status": "available",
+        },
+        {
+            "doctor_name": "Dr. Priya",
+            "speciality": "Dentist",
+            "date": dt.date(2026, 6, 6),
+            "start_time": _parse_time("11:30 AM"),
+            "end_time": _parse_time("12:00 PM"),
+            "status": "available",
+        },
+        {
+            "doctor_name": "Dr. Priya",
+            "speciality": "Dentist",
+            "date": dt.date(2026, 6, 6),
+            "start_time": _parse_time("12:00 PM"),
+            "end_time": _parse_time("12:30 PM"),
+            "status": "available",
+        },
+        {
+            "doctor_name": "Dr. Priya",
+            "speciality": "Dentist",
+            "date": dt.date(2026, 6, 6),
+            "start_time": _parse_time("12:30 PM"),
+            "end_time": _parse_time("01:00 PM"),
+            "status": "available",
+        },
+    ]
+
+    for slot in sample_slots:
+        db.add(DoctorAvailability(**slot))
+    db.commit()
+
+
+@app.on_event("startup")
+def startup_seed_data() -> None:
+    db = next(get_db())
+    try:
+        _seed_initial_doctor_availability(db)
+    finally:
+        db.close()
+
+
+# -----------------------------------------------------------------------------
+# Existing appointment endpoints
+# -----------------------------------------------------------------------------
+@app.post("/schedule_appointment/", response_model=AppointmentResponse)
+def schedule_appointment(request: AppointmentRequest, db: Session = Depends(get_db)):
+    new_appointment = Appointment(
+        patient_name=request.patient_name.strip(),
+        phone_number=request.phone_number.strip() if request.phone_number else None,
+        reason=request.reason,
+        start_time=request.start_time,
+    )
+    db.add(new_appointment)
+    db.commit()
+    db.refresh(new_appointment)
+    return _appointment_to_response(new_appointment)
+
+
+@app.post("/cancel_appointment/", response_model=CancelAppointmentResponse)
+def cancel_appointment(request: CancelAppointmentRequest, db: Session = Depends(get_db)):
+    patient_name = request.patient_name.strip()
+    start_dt = dt.datetime.combine(request.date, dt.time.min)
+    end_dt = start_dt + dt.timedelta(days=1)
+
+    all_appointments = db.execute(
+        select(Appointment).where(
+            func.lower(Appointment.patient_name) == patient_name.lower(),
+            Appointment.start_time >= start_dt,
+            Appointment.start_time < end_dt,
+        )
+    ).scalars().all()
+
+    if not all_appointments:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No appointments found for '{patient_name}' on {request.date.isoformat()}",
+        )
+
+    appointments = [a for a in all_appointments if not a.cancelled]
+    if not appointments:
+        raise HTTPException(
+            status_code=404,
+            detail=f"All appointments for '{patient_name}' on {request.date.isoformat()} are already canceled",
+        )
+
+    for appointment in appointments:
+        appointment.cancelled = True
+
+        # Free the related doctor availability slot, if appointment_id is mapped.
+        slot = db.execute(
+            select(DoctorAvailability).where(DoctorAvailability.appointment_id == appointment.id)
+        ).scalar_one_or_none()
+        if slot:
+            slot.status = "available"
+            slot.appointment_id = None
+
+    db.commit()
+    return CancelAppointmentResponse(canceled_count=len(appointments))
+
+
+@app.get("/list_appointments/", response_model=list[AppointmentResponse])
+def list_appointments(
+    date: dt.date | None = Query(default=None, description="Date to list appointments for, defaults to today"),
+    db: Session = Depends(get_db),
+):
+    list_date = date or dt.date.today()
+    start_dt = dt.datetime.combine(list_date, dt.time.min)
+    end_dt = start_dt + dt.timedelta(days=1)
+
+    result = db.execute(
+        select(Appointment)
+        .where(Appointment.cancelled == False)
+        .where(Appointment.start_time >= start_dt)
+        .where(Appointment.start_time < end_dt)
+        .order_by(Appointment.start_time.asc())
+    )
+
+    return [_appointment_to_response(appointment) for appointment in result.scalars().all()]
+
+
+# -----------------------------------------------------------------------------
+# Optional endpoint to ingest doctor availability rows into the new table
+# -----------------------------------------------------------------------------
+@app.post("/seed_doctor_availability/", response_model=SeedDoctorAvailabilityResponse)
+def seed_doctor_availability(request: SeedDoctorAvailabilityRequest, db: Session = Depends(get_db)):
+    inserted_count = 0
+
+    for item in request.slots:
+        start_time = _parse_time(item.start_time)
+        end_time = _parse_time(item.end_time)
+        status = _normalize(item.status)
+
+        if status not in {"available", "booked"}:
+            raise HTTPException(status_code=400, detail="status must be either 'available' or 'booked'")
+
+        existing_slot = db.execute(
+            select(DoctorAvailability).where(
+                func.lower(DoctorAvailability.doctor_name) == _normalize(item.doctor_name),
+                DoctorAvailability.date == item.date,
+                DoctorAvailability.start_time == start_time,
+            )
+        ).scalar_one_or_none()
+
+        if existing_slot:
+            existing_slot.speciality = item.speciality.strip()
+            existing_slot.end_time = end_time
+            existing_slot.status = status
+        else:
+            db.add(
+                DoctorAvailability(
+                    doctor_name=item.doctor_name.strip(),
+                    speciality=item.speciality.strip(),
+                    date=item.date,
+                    start_time=start_time,
+                    end_time=end_time,
+                    status=status,
+                )
+            )
+            inserted_count += 1
+
+    db.commit()
+
+    return SeedDoctorAvailabilityResponse(
+        inserted_count=inserted_count,
+        message=f"Doctor availability saved. New rows inserted: {inserted_count}.",
+    )
+
+
+@app.get("/list_doctor_availability/", response_model=list[DoctorAvailabilityListItem])
+def list_doctor_availability(
+    date: dt.date | None = Query(default=None, description="Date to list all doctor slots for"),
+    db: Session = Depends(get_db),
+):
+    list_date = date or dt.date.today()
+    slots = db.execute(
+        select(DoctorAvailability)
+        .where(DoctorAvailability.date == list_date)
+        .order_by(DoctorAvailability.doctor_name.asc(), DoctorAvailability.start_time.asc())
+    ).scalars().all()
+
+    return [
+        DoctorAvailabilityListItem(
+            id=slot.id,
+            doctor_name=slot.doctor_name,
+            speciality=slot.speciality,
+            date=slot.date,
+            start_time=_format_time(slot.start_time),
+            end_time=_format_time(slot.end_time),
+            status=slot.status,
+        )
+        for slot in slots
+    ]
+
+
+# -----------------------------------------------------------------------------
+# Vapi tool endpoint 1: get_available_doctors
+# -----------------------------------------------------------------------------
+@app.post("/get_available_doctors/", response_model=GetAvailableDoctorsResponse)
+def get_available_doctors(request: GetAvailableDoctorsRequest, db: Session = Depends(get_db)):
+    query = select(DoctorAvailability).where(
+        DoctorAvailability.date == request.date,
+        func.lower(DoctorAvailability.status) == "available",
+    )
+
+    if request.speciality:
+        query = query.where(func.lower(DoctorAvailability.speciality).contains(_normalize(request.speciality)))
+
+    if request.doctor_name:
+        query = query.where(func.lower(DoctorAvailability.doctor_name).contains(_normalize(request.doctor_name)))
+
+    available_slots = db.execute(
+        query.order_by(
+            DoctorAvailability.doctor_name.asc(),
+            DoctorAvailability.start_time.asc(),
+        )
+    ).scalars().all()
+
+    doctors_map: dict[tuple[str, str], list[AvailableSlotResponse]] = {}
+
+    for slot in available_slots:
+        key = (slot.doctor_name, slot.speciality)
+        doctors_map.setdefault(key, []).append(
+            AvailableSlotResponse(
+                start_time=_format_time(slot.start_time),
+                end_time=_format_time(slot.end_time),
+                status=slot.status,
+            )
+        )
+
+    available_doctors = [
+        DoctorAvailabilityResponse(
+            doctor_name=doctor_name,
+            speciality=speciality,
+            available_slots=slots,
+        )
+        for (doctor_name, speciality), slots in doctors_map.items()
+    ]
+
+    if not available_doctors:
+        message = f"No doctors are available on {request.date.isoformat()}."
+    else:
+        names = ", ".join([doctor.doctor_name for doctor in available_doctors])
+        message = f"Available doctors on {request.date.isoformat()}: {names}."
+
+    return GetAvailableDoctorsResponse(
+        date=request.date,
+        available_doctors=available_doctors,
+        message=message,
+    )
+
+
+# -----------------------------------------------------------------------------
+# Vapi tool endpoint 2: book_doctor_appointment
+# -----------------------------------------------------------------------------
+@app.post("/book_doctor_appointment/", response_model=BookDoctorAppointmentResponse)
+def book_doctor_appointment(request: BookDoctorAppointmentRequest, db: Session = Depends(get_db)):
+    selected_start_time = _parse_time(request.start_time)
+
+    slot_query = select(DoctorAvailability).where(
+        func.lower(DoctorAvailability.doctor_name) == _normalize(request.doctor_name),
+        DoctorAvailability.date == request.date,
+        DoctorAvailability.start_time == selected_start_time,
+    )
+
+    if request.speciality:
+        slot_query = slot_query.where(func.lower(DoctorAvailability.speciality).contains(_normalize(request.speciality)))
+
+    selected_slot = db.execute(slot_query).scalar_one_or_none()
+
+    if not selected_slot:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No slot found for {request.doctor_name} on {request.date.isoformat()} at {request.start_time}.",
+        )
+
+    if _normalize(selected_slot.status) != "available":
+        alternative_slots = db.execute(
+            select(DoctorAvailability)
+            .where(
+                func.lower(DoctorAvailability.doctor_name) == _normalize(request.doctor_name),
+                DoctorAvailability.date == request.date,
+                func.lower(DoctorAvailability.status) == "available",
+            )
+            .order_by(DoctorAvailability.start_time.asc())
+        ).scalars().all()
+
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": f"The selected slot is already booked for {request.doctor_name}.",
+                "available_slots": [
+                    {
+                        "start_time": _format_time(slot.start_time),
+                        "end_time": _format_time(slot.end_time),
+                    }
+                    for slot in alternative_slots
+                ],
+            },
+        )
+
+    appointment_datetime = dt.datetime.combine(request.date, selected_slot.start_time)
+    reason_text = request.reason or "Doctor appointment"
+
+    new_appointment = Appointment(
+        patient_name=request.patient_name.strip(),
+        phone_number=request.phone_number.strip() if request.phone_number else None,
+        reason=reason_text,
+        doctor_name=selected_slot.doctor_name,
+        speciality=selected_slot.speciality,
+        start_time=appointment_datetime,
+    )
+
+    db.add(new_appointment)
+    db.flush()
+
+    selected_slot.status = "booked"
+    selected_slot.appointment_id = new_appointment.id
+
+    db.commit()
+    db.refresh(new_appointment)
+
+    response_obj = _appointment_to_response(new_appointment)
+    message = (
+        f"Appointment booked successfully with {selected_slot.doctor_name} "
+        f"on {request.date.strftime('%B %d, %Y')} at {_format_time(selected_slot.start_time)}."
+    )
+
+    return BookDoctorAppointmentResponse(
+        success=True,
+        message=message,
+        appointment=response_obj,
+    )
+
+
+if __name__ == "__main__":
+    uvicorn.run("backend:app", host="127.0.0.1", port=4444, reload=True)

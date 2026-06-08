@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+*.db
+.git/
+.cursor/
+terminals/
+assets/
+*_backup.py
+dummy_frontend.py
+demo_db.py
+README.md
